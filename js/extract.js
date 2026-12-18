@@ -134,6 +134,37 @@ export function extractAirports(text, airports) {
   return result;
 }
 
+// 无年份日期取哪一年：默认今年；跨年时（12 月截图里排到 1 月的班）取明年，
+// 反之（1 月截图里还有 12 月的班）取去年。
+export function yearForMonth(month, now = new Date()) {
+  const year = now.getFullYear();
+  const current = now.getMonth() + 1;
+  if (month < current - 6) return year + 1;
+  if (month > current + 6) return year - 1;
+  return year;
+}
+
+// 飞行计划卡片左侧日期框单独识别出的文字规整成「19,12月」；认不出返回空串。
+// 只认数字和逗号时「月」常被读成 8：「19,128」= 19,12月，「5,18」= 5,1月。
+export function normalizeBoxDate(text) {
+  const match = /(\d{1,2})\s*[,，.]+\s*(\d{1,3})/.exec(String(text || '').replace(/\s+/g, ''));
+  if (!match) return '';
+  const day = parseInt(match[1], 10);
+  const digits = match[2];
+  let month = parseInt(digits.slice(0, 2), 10);
+  if (!(digits.length >= 2 && month >= 1 && month <= 12)) month = parseInt(digits[0], 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return '';
+  return `${day},${month}月`;
+}
+
+// 「截止今日机型最近经历：A320系列：2026-12-12」是飞行经历，不是航班日期。
+function maskExperienceDates(text) {
+  return text
+    .split(/(\r\n|\r|\n)/)
+    .map((line) => (/最\s*近\s*经\s*历|系\s*列\s*[:：]?\s*20\d{2}\s*[年./-]/.test(line) ? ' '.repeat(line.length) : line))
+    .join('');
+}
+
 export function extractHintsCore(text, airports) {
   // 原始的整段文本提取：合并的日期 / 航班 / 机场。
   const upper = text.toUpperCase();
@@ -165,12 +196,13 @@ export function extractHintsCore(text, airports) {
     lastIndex = match.index + match[0].length;
   }
   masked += text.slice(lastIndex);
-  const fallbackYear = new Date().getFullYear();
   for (const match of masked.matchAll(/(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日?(?!\d)/g)) {
-    addDay(fallbackYear, parseInt(match[1], 10), parseInt(match[2], 10));
+    const month = parseInt(match[1], 10);
+    addDay(yearForMonth(month), month, parseInt(match[2], 10));
   }
-  for (const match of masked.matchAll(/(?<!\d)(\d{1,2})\s*[,，]\s*(\d{1,2})\s*月(?!\d)/g)) {
-    addDay(fallbackYear, parseInt(match[2], 10), parseInt(match[1], 10));
+  for (const match of masked.matchAll(/(?<!\d)(\d{1,2})\s*[,，.]{1,2}\s*(\d{1,2})\s*月(?!\d)/g)) {
+    const month = parseInt(match[2], 10);
+    addDay(yearForMonth(month), month, parseInt(match[1], 10));
   }
   const dateParts = [];
   for (const { year, month, days } of groupedDates.values()) {
@@ -193,7 +225,7 @@ export function extractHints(text, airports) {
     validDay(parseInt(match[1], 10), parseInt(match[2], 10), parseInt(match[3], 10)),
   );
   if (!anchors.length) {
-    const hints = extractHintsCore(text, airports);
+    const hints = extractHintsCore(maskExperienceDates(text), airports);
     hints.groups = [];
     return hints;
   }

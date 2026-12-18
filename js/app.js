@@ -9,7 +9,7 @@
 // 在内存中解密；不存在 data.enc 时回退到明文 data.json + template.docx
 //（本地开发用，tools/pack.mjs --plain 产出）。
 
-import { extractHints } from './extract.js';
+import { extractHints, normalizeBoxDate } from './extract.js';
 import { generateDocument } from './docx.js';
 import { decryptBundle, base64Decode } from './crypto.js';
 
@@ -59,10 +59,9 @@ function applyValues(values) {
     $('date').value = values.date;
     $('date').classList.add('filled');
   }
-  if (values.flights) {
-    $('flights').value = values.flights;
-    $('flights').classList.add('filled');
-  }
+  // 没认出航班号也要清空，免得上一张截图的航班号留在框里。
+  $('flights').value = values.flights || '';
+  $('flights').classList.toggle('filled', Boolean(values.flights));
   applyAirports(values.airport_ids);
 }
 
@@ -175,20 +174,122 @@ async function browserOcr(file) {
   const canvas = await preprocessImage(file);
   const t0 = performance.now();
   await ensureWorkerLang(worker, 'chi_sim');
-  let result = await worker.recognize(canvas);
-  let text = result.data.text.trim();
-  // 兜底：chi_sim 没读出航班号时，换 chi_sim+eng 再识别一次。
-  if (!/[A-Z]{2}\d{3,4}/.test(text)) {
+  let result = await worker.recognize(canvas, {}, { blocks: true });
+  let text = tidyOcrText(result.data.text);
+  // 兜底：chi_sim 没读出航班号时，换 chi_sim+eng 再识别一次。收起状态的
+  // 飞行计划截图（有「飞行计划」、没有「航班日期 / 航班号」）里本就没有航班号，不必重识。
+  const collapsedPlan = /飞行计划/.test(text) && !/航班日期|航班号/.test(text);
+  if (!collapsedPlan && !/[A-Z]{2}\d{3,4}/.test(text)) {
     await ensureWorkerLang(worker, 'chi_sim+eng');
-    result = await worker.recognize(canvas);
-    text = result.data.text.trim();
+    result = await worker.recognize(canvas, {}, { blocks: true });
+    text = tidyOcrText(result.data.text);
+  }
+  // 收起状态的「飞行计划」卡片只有左侧小日期框（如「19,12月」），整页识别
+  // 读不出来；没有「航班日期」时，用原图左侧一条单独定位星期标签再逐个识别。
+  if (!/航班日期/.test(text)) {
+    try {
+      const boxes = await planBoxDates(file, collectLines(result.data), canvas.width);
+      // 用「；」隔开：空格隔开时「19,12月 20,12月」会被读成「12月20日」。
+      if (boxes.length) text += `\n飞行计划日期框：${boxes.join('；')}`;
+    } catch (e) {
+      console.warn('日期框识别失败', e);
+    }
   }
   return { text, seconds: (performance.now() - t0) / 1000 };
+}
+
+// tesseract.js 会在汉字之间插空格（「航班 日期」「最 近 经 历」），
+// 提取规则按连续汉字写，先把汉字之间的空格去掉。
+function tidyOcrText(raw) {
+  return String(raw || '')
+    .replace(/(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])/g, '')
+    .trim();
+}
+
+function collectLines(data) {
+  if (Array.isArray(data.lines) && data.lines.length) return data.lines;
+  const lines = [];
+  for (const block of data.blocks || []) {
+    for (const paragraph of block.paragraphs || []) lines.push(...(paragraph.lines || []));
+  }
+  return lines;
+}
+
+// 日期框只含数字、逗号和「月」，单独用 eng + 白名单识别最准；按需才加载。
+let digitWorkerPromise = null;
+function getDigitWorker() {
+  if (digitWorkerPromise) return digitWorkerPromise;
+  digitWorkerPromise = (async () => {
+    const Tesseract = await loadTesseract();
+    const worker = await Tesseract.createWorker('eng');
+    await worker.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: '0123456789,' });
+    return worker;
+  })();
+  digitWorkerPromise.catch(() => {
+    digitWorkerPromise = null;
+  });
+  return digitWorkerPromise;
+}
+
+async function planBoxDates(file, lines, ocrWidth) {
+  // 每张卡片的航线行（含「(ZUTF)」这类四字码）与左侧日期框同高；日期框
+  // 位置按截图宽度的比例定位（实测 1206 宽 iPhone 截图）。
+  const bitmap = await createImageBitmap(file);
+  const W = bitmap.width;
+  const scale = ocrWidth / W;
+  const canvas = document.createElement('canvas');
+  try {
+    canvas.width = Math.max(1, Math.round(W * 0.22));
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d');
+    if ('filter' in ctx) ctx.filter = 'grayscale(1)';
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height, 0, 0, canvas.width, canvas.height);
+  } finally {
+    bitmap.close();
+  }
+  const rows = [];
+  for (const line of lines) {
+    if (!/\(\s*Z[A-Z]/i.test(line.text || '')) continue;
+    const y = line.bbox.y0 / scale;
+    if (rows.some((row) => Math.abs(row - y) < W * 0.08)) continue;
+    rows.push(y);
+  }
+  rows.sort((a, b) => a - b);
+  const boxes = [];
+  if (!rows.length) return boxes;
+  const worker = await getDigitWorker();
+  // 先试实测最准的框，认不出再试稍微放宽 / 下移的两个。
+  const tries = [
+    [0.047, 0.038, 0.105, 0.058],
+    [0.045, 0.045, 0.11, 0.058],
+    [0.045, 0.03, 0.11, 0.066],
+  ];
+  for (const y of rows) {
+    for (const [fx, fy, fw, fh] of tries) {
+      const left = Math.round(W * fx);
+      const top = Math.round(y + W * fy);
+      const rectangle = {
+        left,
+        top,
+        width: Math.min(canvas.width - left, Math.round(W * fw)),
+        height: Math.min(canvas.height - top, Math.round(W * fh)),
+      };
+      if (rectangle.width <= 0 || rectangle.height <= 0) break;
+      const result = await worker.recognize(canvas, { rectangle });
+      const box = normalizeBoxDate(result.data.text);
+      if (box) {
+        boxes.push(box);
+        break;
+      }
+    }
+  }
+  return boxes;
 }
 
 // ---------- 主流程 ----------
 
 async function autoRun() {
+  let missingFlights = false;
   $('result').className = 'result';
   generatedFile = null;
   try {
@@ -201,7 +302,11 @@ async function autoRun() {
       const { text, seconds } = await browserOcr(currentFile);
       $('ocrText').value = text;
       status(`识别完成（用时 ${seconds.toFixed(1)} 秒），正在自动匹配并生成…`);
-      applyHints(extractHints(text, airportData));
+      const hints = extractHints(text, airportData);
+      applyHints(hints);
+      if (!hints.flights) {
+        missingFlights = true;
+      }
     } else {
       const text = $('ocrText').value.trim();
       if (!text) {
@@ -216,6 +321,13 @@ async function autoRun() {
       return;
     }
     await generate();
+    if (missingFlights) {
+      status(
+        '截图里没有航班号（飞行计划卡片是收起的），航班号一栏已留空。' +
+          '请在飞行准备网把每天的卡片点开（右侧蓝色箭头）显示「航班号」后再截图，或手动填写航班号后点“重新生成”。',
+        true,
+      );
+    }
   } catch (e) {
     status(e.message, true);
   }
